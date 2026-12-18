@@ -107,6 +107,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
         }
     }
 
+    let mut host_seen = false;
     for block in &mut kawa.blocks {
         if let Block::Header(header) = block {
             let Store::Slice(key) = &header.key else {
@@ -114,6 +115,20 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
             };
             let key = key.data(buf);
             if compare_no_case(key, b"host") {
+                // RFC 9112 §3.2: a request with more than one Host field line
+                // is answered 400. Every Host line is elided below and only
+                // the first one could name the authority, so a second line was
+                // dropped without a trace: the request was routed and
+                // forwarded as if its sender had not said two things about
+                // where it was going. The count is of lines, whatever their
+                // values, and whether or not the request line names the
+                // authority itself.
+                if host_seen && kawa.kind == Kind::Request {
+                    kawa.parsing_phase
+                        .error("More than one Host header field".into());
+                    return;
+                }
+                host_seen = true;
                 // request line has higher priority than Host header
                 if let Store::Empty = authority {
                     mem::swap(&mut authority, &mut header.val);
