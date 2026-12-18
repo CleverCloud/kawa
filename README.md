@@ -365,3 +365,10 @@ out: [
 [Foo]: bar
 
 ```
+
+`out` is not the only place that references the `Buffer`. A converter may stop before the end of
+`blocks`, for instance when an HTTP/2 flow control window closes in the middle of a body. The
+`Blocks` it left reference the `Buffer` too, and so do the crumbs of the cookie jar and the status
+line until a converter takes them. `Kawa::leftmost_ref` counts them, so the `Buffer` is never
+released under them, and `Kawa::push_left` realigns them with the rest. `Kawa::consume` can
+therefore be called while `blocks` is not empty.
