@@ -202,7 +202,27 @@ fn http_status(i: &[u8]) -> IResult<&[u8], (&[u8], u16)> {
     }
 }
 
+/// Refuses a token that holds no character.
+///
+/// The scanners above take zero or more characters, and the grammar wants at
+/// least one for a method and a field name (RFC 9110 §5.6.2, `token = 1*tchar`)
+/// and for a request-target (RFC 9112 §3.2, none of whose four forms is empty).
+/// The token is only known to be empty once the byte that ends it has been
+/// read, so this is never a verdict on a line that is still arriving. The
+/// error points at the place the token should have been.
+#[inline]
+fn at_least_one(token: &[u8]) -> Result<(), NomError<nom::error::Error<&[u8]>>> {
+    if token.is_empty() {
+        return Err(error_position(token, NomErrorKind::TakeWhile1));
+    }
+    Ok(())
+}
+
 /// parse first line of HTTP request into RawStatusLine, including terminating CRLF
+///
+/// An empty method (` / HTTP/1.1`) or an empty request-target (`GET  HTTP/1.1`)
+/// is an error: neither is a request line, and a message that carried one was
+/// forwarded with it.
 ///
 /// example: `GET www.clever.cloud.com HTTP/1.1\r\n`
 #[inline]
@@ -210,8 +230,10 @@ fn http_status(i: &[u8]) -> IResult<&[u8], (&[u8], u16)> {
 pub fn parse_request_line(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8], Version)> {
     let (i, method) = tchar::take_while_fast(i)?;
     let (i, _) = space(i)?;
+    at_least_one(method)?;
     let (i, uri) = vchar::take_while_fast(i)?;
     let (i, _) = space(i)?;
+    at_least_one(uri)?;
     let (i, version) = http_version(i)?;
     let (i, _) = crlf(i)?;
     Ok((i, (method, uri, version)))
@@ -254,6 +276,8 @@ pub fn trim_ows(mut data: &[u8]) -> &[u8] {
 pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>> {
     let (i, key) = tchar::take_while_fast(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
+    // `: value` is not a field line: a field name is a token.
+    at_least_one(key)?;
     let (i, _) = take_while(AsChar::is_space).parse(i)?;
     if compare_no_case(key, b"cookie") {
         return Ok((i, None));
@@ -271,6 +295,8 @@ pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>
 pub fn parse_header(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8])> {
     let (i, key) = tchar::take_while_fast(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
+    // `: value` is not a field line: a field name is a token.
+    at_least_one(key)?;
     let (i, _) = take_while(AsChar::is_space).parse(i)?;
     let (i, val) = achar::take_while_fast(i)?;
     let (i, _) = crlf(i)?;
