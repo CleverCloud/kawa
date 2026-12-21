@@ -1,7 +1,8 @@
 use std::{io::Write, str::from_utf8};
 
 use kawa::{
-    h1, Block, BodySize, Buffer, Flags, Kawa, Kind, OutBlock, ParsingPhase, SliceBuffer, Store,
+    h1, Block, BodySize, Buffer, Flags, Kawa, Kind, OutBlock, ParsingErrorKind, ParsingPhase,
+    ParsingPhaseMarker, SliceBuffer, StatusLine, Store,
 };
 
 #[test]
@@ -571,6 +572,241 @@ fn response_without_length_is_close_delimited() {
         assert_eq!(resp.body_size, BodySize::Length(0));
         assert!(end_of_headers_flags(&resp).end_stream);
     }
+}
+
+/// Parses `message` whole and returns the phase the parser stopped in.
+fn phase_after(kind: Kind, message: &[u8]) -> ParsingPhase {
+    let mut buffer = vec![0; 4096];
+    let mut kawa = Kawa::new(kind, Buffer::new(SliceBuffer(&mut buffer[..])));
+    kawa.storage.write_all(message).expect("write");
+    h1::parse(&mut kawa, &mut h1::NoCallbacks);
+    kawa.parsing_phase
+}
+
+/// Parses `message` one byte at a time and returns, with the phase the parser
+/// stopped in, how many bytes it had been given when it first reported an
+/// error.
+fn phase_after_each_byte(kind: Kind, message: &[u8]) -> (ParsingPhase, Option<usize>) {
+    let mut buffer = vec![0; 4096];
+    let mut kawa = Kawa::new(kind, Buffer::new(SliceBuffer(&mut buffer[..])));
+    let mut refused_at = None;
+    for (given, byte) in message.iter().enumerate() {
+        kawa.storage.write_all(&[*byte]).expect("write");
+        h1::parse(&mut kawa, &mut h1::NoCallbacks);
+        if kawa.is_error() && refused_at.is_none() {
+            refused_at = Some(given + 1);
+        }
+    }
+    (kawa.parsing_phase, refused_at)
+}
+
+fn is_error_in(phase: ParsingPhase, marker: ParsingPhaseMarker) -> bool {
+    matches!(phase, ParsingPhase::Error { marker: found, .. } if found == marker)
+}
+
+#[test]
+fn request_line_method_and_target_are_not_empty() {
+    // RFC 9110 §5.6.2: a method is a token, `1*tchar`. RFC 9112 §3.2: none of
+    // the four forms of a request-target is empty. The scanners take zero or
+    // more characters, so ` / HTTP/1.1` and `GET  HTTP/1.1` were request
+    // lines, routed (the second one as `/`) and forwarded as received.
+    const REFUSED: &[&[u8]] = &[
+        b" / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET  HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"  HTTP/1.1\r\nHost: a\r\n\r\n",
+    ];
+    for request in REFUSED {
+        let phase = phase_after(Kind::Request, request);
+        assert!(
+            is_error_in(phase, ParsingPhaseMarker::StatusLine),
+            "{:?} must be refused on its request line, got {phase:?}",
+            from_utf8(request)
+        );
+    }
+
+    // The verdict needs the byte that ends the token and no more: an empty
+    // method is known at the first space, an empty target at the second.
+    let (phase, refused_at) = phase_after_each_byte(Kind::Request, REFUSED[0]);
+    assert!(is_error_in(phase, ParsingPhaseMarker::StatusLine));
+    assert_eq!(refused_at, Some(1));
+    let (phase, refused_at) = phase_after_each_byte(Kind::Request, REFUSED[1]);
+    assert!(is_error_in(phase, ParsingPhaseMarker::StatusLine));
+    assert_eq!(refused_at, Some(b"GET  ".len()));
+
+    // One character is a token, and `*` is a request-target. A request line
+    // that arrives one byte at a time is never refused for a token that is
+    // only not there yet.
+    const ACCEPTED: &[&[u8]] = &[
+        b"G / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    ];
+    for request in ACCEPTED {
+        assert_eq!(
+            phase_after(Kind::Request, request),
+            ParsingPhase::Terminated,
+            "{:?}",
+            from_utf8(request)
+        );
+        assert_eq!(
+            phase_after_each_byte(Kind::Request, request),
+            (ParsingPhase::Terminated, None),
+            "{:?}",
+            from_utf8(request)
+        );
+    }
+}
+
+#[test]
+fn field_name_is_not_empty() {
+    // RFC 9110 §5.1: a field name is a token. `: ab` was a header with an
+    // empty name, kept in the message and forwarded as received. The same
+    // parsers read the fields of a request, of a response and of a trailer
+    // section.
+    const REFUSED: &[(Kind, &[u8], ParsingPhaseMarker)] = &[
+        (
+            Kind::Request,
+            b"GET / HTTP/1.1\r\nHost: a\r\n: ab\r\n\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Request,
+            b"GET / HTTP/1.1\r\n: ab\r\nHost: a\r\n\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Request,
+            b"GET / HTTP/1.1\r\nHost: a\r\n:\r\n\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Response,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n: ab\r\n\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n: ab\r\n\r\n",
+            ParsingPhaseMarker::Trailers,
+        ),
+    ];
+    for (kind, message, marker) in REFUSED {
+        let phase = phase_after(*kind, message);
+        assert!(
+            is_error_in(phase, *marker),
+            "{:?} must be refused in {marker:?}, got {phase:?}",
+            from_utf8(message)
+        );
+        // Byte by byte, the line is refused at its colon: the error points at
+        // the place the name should have been.
+        let (phase, refused_at) = phase_after_each_byte(*kind, message);
+        let name_at = message
+            .windows(3)
+            .position(|window| window == b"\n: " || window == b"\n:\r")
+            .expect("the message holds a nameless line")
+            + 1;
+        assert_eq!(
+            phase,
+            ParsingPhase::Error {
+                marker: *marker,
+                kind: ParsingErrorKind::Consuming {
+                    index: name_at as u32
+                },
+            },
+            "{:?}",
+            from_utf8(message)
+        );
+        assert_eq!(refused_at, Some(name_at + 1), "{:?}", from_utf8(message));
+    }
+
+    // A name of one character is a name, and the empty line that ends a
+    // header or a trailer section is still that, whole or byte by byte.
+    const ACCEPTED: &[(Kind, &[u8])] = &[
+        (Kind::Request, b"GET / HTTP/1.1\r\nHost: a\r\nx: ab\r\n\r\n"),
+        (
+            Kind::Response,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx:\r\n\r\n",
+        ),
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nx: ab\r\n\r\n",
+        ),
+    ];
+    for (kind, message) in ACCEPTED {
+        assert_eq!(
+            phase_after(*kind, message),
+            ParsingPhase::Terminated,
+            "{:?}",
+            from_utf8(message)
+        );
+        assert_eq!(
+            phase_after_each_byte(*kind, message),
+            (ParsingPhase::Terminated, None),
+            "{:?}",
+            from_utf8(message)
+        );
+    }
+}
+
+#[test]
+fn more_than_one_host_line_is_refused() {
+    // RFC 9112 §3.2: a server MUST respond with 400 to a request that holds
+    // more than one Host field line. Every Host line is elided and the first
+    // one named the authority, so a second line was dropped without a trace.
+    const REFUSED: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+        // two lines that agree are two lines
+        b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: a.example\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.example\r\nX-Between: 1\r\nhOsT: b.example\r\n\r\n",
+        // the request line names the authority: the lines are counted all the same
+        b"GET http://c.example/ HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+    ];
+    for request in REFUSED {
+        let phase = phase_after(Kind::Request, request);
+        assert_eq!(
+            phase,
+            ParsingPhase::Error {
+                marker: ParsingPhaseMarker::Headers,
+                kind: ParsingErrorKind::Processing {
+                    message: "More than one Host header field"
+                },
+            },
+            "{:?}",
+            from_utf8(request)
+        );
+    }
+
+    // One Host line names the authority, unless the request line does.
+    for (request, expected) in [
+        (
+            &b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"[..],
+            &b"a.example"[..],
+        ),
+        (
+            b"GET http://c.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            b"c.example",
+        ),
+    ] {
+        let mut buffer = vec![0; 4096];
+        let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+        req.storage.write_all(request).expect("write");
+        h1::parse(&mut req, &mut h1::NoCallbacks);
+        assert!(req.is_terminated(), "{:?}", from_utf8(request));
+        let StatusLine::Request { authority, .. } = &req.detached.status_line else {
+            panic!("a request has a request line");
+        };
+        assert_eq!(authority.data(req.storage.buffer()), expected);
+    }
+
+    // A response is not a request: Host means nothing there, and the lines
+    // are elided as they always were.
+    assert_eq!(
+        phase_after(
+            Kind::Response,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nHost: a\r\nHost: b\r\n\r\n"
+        ),
+        ParsingPhase::Terminated
+    );
 }
 
 #[test]
