@@ -58,12 +58,25 @@ impl<T: AsBuffer> Kawa<T> {
         }
     }
 
-    /// Synchronize back all the Stores from out with the underlying data of Buffer.
+    /// Synchronize back every Store that reads from the Buffer with its underlying data.
     /// This is necessary after a Buffer::shift.
+    ///
+    /// The Stores of out are not the only ones that point into the Buffer: so do the blocks a
+    /// converter has not taken yet, the crumbs left in the cookie jar and the fields of a status
+    /// line that was not popped. A shift moves the bytes of all of them, so all of them are
+    /// moved here. Rebasing out alone left the others pointing `amount` bytes too far, at
+    /// whatever the Buffer holds there: later bytes of the same message.
     pub fn push_left(&mut self, amount: u32) {
         for block in &mut self.out {
             block.push_left(amount);
         }
+        for block in &mut self.blocks {
+            block.push_left(amount);
+        }
+        for crumb in &mut self.detached.jar {
+            crumb.push_left(amount);
+        }
+        self.detached.status_line.push_left(amount);
     }
 
     /// Convert Kawa representation from Blocks to a protocol specific representation in out.
@@ -109,11 +122,11 @@ impl<T: AsBuffer> Kawa<T> {
     /// vector and truncates any partially consumed block. It manages the underlying Buffer,
     /// shifting and synchronizing the data if it deems appropriate.
     ///
-    /// note: this function assumes blocks is empty! To respect this invariant you should always
-    /// call prepare before consume
+    /// note: blocks does not have to be empty. A converter may stop before the end of the blocks
+    /// (a flow control window that closes in the middle of a body, a header block that waits for
+    /// its end) and what it wrote before stopping still has to be consumed. The blocks it left,
+    /// the cookie jar and the status line are kept in sync with the Buffer like out is.
     pub fn consume(&mut self, mut amount: usize) {
-        // assert!(self.blocks.is_empty());
-        // assert!(self.detached.jar.is_empty());
         if amount > 0 {
             self.consumed = true;
         }
@@ -170,6 +183,21 @@ impl<T: AsBuffer> Kawa<T> {
                 }
                 _ => {}
             }
+        }
+        // So do the Stores that are not in out yet: the blocks a converter left, the crumbs of
+        // the cookie jar and the fields of the status line. They are newer than out and usually
+        // sit further in the Buffer, but nothing guarantees it, and `push_left` rebases them
+        // with the rest: none of them may be left below the amount the Buffer is shifted by.
+        // Like a Detached slice, they can lower the result, never raise it.
+        let queued = self
+            .blocks
+            .iter()
+            .filter_map(Block::leftmost_ref)
+            .chain(self.detached.jar.iter().filter_map(Pair::leftmost_ref))
+            .chain(self.detached.status_line.leftmost_ref())
+            .min();
+        if let Some(queued) = queued {
+            leftmost = leftmost.min(queued);
         }
         if has_slice {
             return leftmost;
@@ -363,10 +391,7 @@ pub enum Block {
 impl Block {
     pub fn push_left(&mut self, amount: u32) {
         match self {
-            Block::Header(header) => {
-                header.key.push_left(amount);
-                header.val.push_left(amount);
-            }
+            Block::Header(header) => header.push_left(amount),
             Block::ChunkHeader(header) => {
                 header.length.push_left(amount);
             }
@@ -374,6 +399,16 @@ impl Block {
                 chunk.data.push_left(amount);
             }
             Block::StatusLine | Block::Cookies | Block::Flags(_) => {}
+        }
+    }
+
+    /// The lowest Buffer offset this Block reads from, if it reads from the Buffer at all.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match self {
+            Block::Header(header) => header.leftmost_ref(),
+            Block::ChunkHeader(header) => header.length.buffer_offset(),
+            Block::Chunk(chunk) => chunk.data.buffer_offset(),
+            Block::StatusLine | Block::Cookies | Block::Flags(_) => None,
         }
     }
 }
@@ -397,6 +432,50 @@ pub enum StatusLine {
 }
 
 impl StatusLine {
+    /// Synchronize back the fields that read from the Buffer after a Buffer::shift.
+    pub fn push_left(&mut self, amount: u32) {
+        match self {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => {
+                method.push_left(amount);
+                authority.push_left(amount);
+                path.push_left(amount);
+                uri.push_left(amount);
+            }
+            StatusLine::Response { status, reason, .. } => {
+                status.push_left(amount);
+                reason.push_left(amount);
+            }
+            StatusLine::Unknown => {}
+        }
+    }
+
+    /// The lowest Buffer offset a field of this StatusLine reads from, if any does.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match self {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => [method, authority, path, uri]
+                .into_iter()
+                .filter_map(Store::buffer_offset)
+                .min(),
+            StatusLine::Response { status, reason, .. } => [status, reason]
+                .into_iter()
+                .filter_map(Store::buffer_offset)
+                .min(),
+            StatusLine::Unknown => None,
+        }
+    }
+
     pub fn pop(&mut self) -> StatusLine {
         match self {
             StatusLine::Request { version, .. } => {
@@ -432,6 +511,20 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// Synchronize back the key and the value after a Buffer::shift.
+    pub fn push_left(&mut self, amount: u32) {
+        self.key.push_left(amount);
+        self.val.push_left(amount);
+    }
+
+    /// The lowest Buffer offset the key or the value reads from, if either does.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match (self.key.buffer_offset(), self.val.buffer_offset()) {
+            (Some(key), Some(val)) => Some(key.min(val)),
+            (key, val) => key.or(val),
+        }
+    }
+
     pub fn elide(&mut self) {
         self.key = Store::Empty;
     }
@@ -522,6 +615,15 @@ impl Store {
                 slice.start -= amount;
             }
             _ => {}
+        }
+    }
+
+    /// Where this Store starts in the Buffer, if it reads from the Buffer: the Stores
+    /// `push_left` moves, and no other.
+    pub fn buffer_offset(&self) -> Option<usize> {
+        match self {
+            Store::Slice(slice) | Store::Detached(slice) => Some(slice.start as usize),
+            _ => None,
         }
     }
 
