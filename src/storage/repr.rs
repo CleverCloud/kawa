@@ -127,7 +127,16 @@ impl<T: AsBuffer> Kawa<T> {
         }
         assert!(amount == 0);
 
-        let can_consume = self.leftmost_ref() - self.storage.start;
+        // `leftmost_ref` is the lowest offset any queued Store still points at, so the
+        // Buffer can be released up to there and no further. A queued Store below
+        // `storage.start` would be a broken invariant: saturate instead of wrapping, which
+        // used to release the whole Buffer under the Stores still queued.
+        let leftmost = self.leftmost_ref();
+        debug_assert!(
+            leftmost >= self.storage.start,
+            "a queued Store points below the start of the Buffer"
+        );
+        let can_consume = leftmost.saturating_sub(self.storage.start);
         self.storage.consume(can_consume);
 
         if self.storage.should_shift() {
@@ -140,17 +149,38 @@ impl<T: AsBuffer> Kawa<T> {
     /// any Store. It measures how much memory could be saved by shifting the Buffer. It can
     /// be used for monitoring, but it's intended use is internal only.
     pub fn leftmost_ref(&self) -> usize {
-        for store in &self.out {
-            if let OutBlock::Store(Store::Slice(slice)) = store {
-                return slice.start as usize;
+        // The out vector is NOT ordered by Buffer offset: the H1 converter drains the whole
+        // cookie jar at the first Block::Cookies, so the crumbs of a later Cookie header are
+        // queued before the headers that precede it in the Buffer, and the authority of the
+        // request line may come from a Host header that follows other headers. The leftmost
+        // reference is therefore the lowest offset over every Store left in out, not the
+        // offset of the first one.
+        let mut has_slice = false;
+        let mut leftmost = usize::MAX;
+        for block in &self.out {
+            match block {
+                OutBlock::Store(Store::Slice(slice)) => {
+                    has_slice = true;
+                    leftmost = leftmost.min(slice.start as usize);
+                }
+                // A Detached slice reads from the Buffer too. It can lower the result,
+                // never raise it.
+                OutBlock::Store(Store::Detached(slice)) => {
+                    leftmost = leftmost.min(slice.start as usize);
+                }
+                _ => {}
             }
         }
-        if self.blocks.is_empty() {
+        if has_slice {
+            return leftmost;
+        }
+        let unreferenced = if self.blocks.is_empty() {
             // conservative estimate
             self.storage.head
         } else {
             self.storage.start
-        }
+        };
+        unreferenced.min(leftmost)
     }
 
     pub fn push_block(&mut self, block: Block) {
